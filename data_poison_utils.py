@@ -107,10 +107,24 @@ class LeNetGTSRB(nn.Module):
         return output
     
     def extract_features(self, x):
-        """A separate method for the Feature Extraction Utility."""
+        """Extracts 400-dimensional flattened conv features."""
         features = self.feature_extractor(x)
         features = features.view(features.size(0), -1)
         return features
+    
+    def extract_penultimate_features(self, x):
+        """
+        Extracts 84-dimensional features from the penultimate layer.
+        These semantic features are used for outlier detection in defense.
+        """
+        features = self.feature_extractor(x)
+        features = features.view(features.size(0), -1)
+        # Pass through classifier layers up to penultimate
+        x = self.classifier[0](features)  # Linear 400->120
+        x = self.classifier[1](x)         # ReLU
+        x = self.classifier[2](x)         # Linear 120->84
+        x = self.classifier[3](x)         # ReLU (penultimate activation)
+        return x
 
 
 class LabelFlippedDataset(Dataset):
