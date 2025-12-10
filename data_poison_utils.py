@@ -78,20 +78,25 @@ def get_normalization_stats(data_dir='./data'):
 
 
 class LeNetGTSRB(nn.Module):
-    """A LeNet-style CNN adapted for the 3-channel, 32x32 GTSRB dataset."""
+    """
+    A LeNet-style CNN adapted for the GTSRB dataset.
+    
+    CRITICAL UPDATE: Uses AdaptiveAvgPool2d to handle variable input sizes.
+    This allows the model to accept both 32x32 (training) and 224x224 (defense) images.
+    The pooling layer always outputs 5x5 feature maps regardless of input resolution.
+    """
     def __init__(self, num_classes=NUM_CLASSES):
         super(LeNetGTSRB, self).__init__()
-        # Input: 3 x 32 x 32
-        self.feature_extractor = nn.Sequential(
-            nn.Conv2d(3, 6, kernel_size=5),   # -> 6 x 28 x 28
-            nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2), # -> 6 x 14 x 14
-            nn.Conv2d(6, 16, kernel_size=5),  # -> 16 x 10 x 10
-            nn.ReLU(),
-            nn.MaxPool2d(kernel_size=2, stride=2)  # -> 16 x 5 x 5
-        )
         
-        # Classifier head
+        # Convolutional layers (no pooling here)
+        self.conv1 = nn.Conv2d(3, 6, kernel_size=5)
+        self.conv2 = nn.Conv2d(6, 16, kernel_size=5)
+        
+        # CRITICAL: Adaptive pooling ensures fixed output size (5x5) 
+        # regardless of input resolution (32x32 or 224x224)
+        self.adaptive_pool = nn.AdaptiveAvgPool2d((5, 5))
+        
+        # Classifier head (expects 16 * 5 * 5 = 400 features)
         self.classifier = nn.Sequential(
             nn.Linear(16 * 5 * 5, 120),
             nn.ReLU(),
@@ -99,26 +104,55 @@ class LeNetGTSRB(nn.Module):
             nn.ReLU(),
             nn.Linear(84, num_classes)
         )
+        
+        # Legacy feature_extractor for compatibility
+        self.feature_extractor = nn.Sequential(
+            self.conv1,
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=2, stride=2),
+            self.conv2,
+            nn.ReLU(),
+            nn.MaxPool2d(kernel_size=2, stride=2)
+        )
 
     def forward(self, x):
-        features = self.feature_extractor(x)
-        features = features.view(features.size(0), -1)  # Flatten
-        output = self.classifier(features)
-        return output
+        # Conv layers with ReLU and pooling
+        x = torch.relu(self.conv1(x))
+        x = nn.functional.max_pool2d(x, 2)
+        x = torch.relu(self.conv2(x))
+        x = nn.functional.max_pool2d(x, 2)
+        
+        # Adaptive pooling to handle any input size
+        x = self.adaptive_pool(x)
+        
+        # Flatten and classify
+        x = x.view(x.size(0), -1)
+        x = self.classifier(x)
+        return x
     
     def extract_features(self, x):
-        """Extracts 400-dimensional flattened conv features."""
-        features = self.feature_extractor(x)
-        features = features.view(features.size(0), -1)
-        return features
+        """
+        Extracts 400-dimensional flattened conv features.
+        Works with any input resolution due to adaptive pooling.
+        """
+        x = torch.relu(self.conv1(x))
+        x = nn.functional.max_pool2d(x, 2)
+        x = torch.relu(self.conv2(x))
+        x = nn.functional.max_pool2d(x, 2)
+        x = self.adaptive_pool(x)  # Always outputs 16 x 5 x 5
+        x = x.view(x.size(0), -1)  # Flatten to 400
+        return x
     
     def extract_penultimate_features(self, x):
         """
         Extracts 84-dimensional features from the penultimate layer.
-        These semantic features are used for outlier detection in defense.
+        These high-level semantic features are optimal for outlier detection.
+        
+        Works with any input resolution (32x32, 224x224, etc.) due to adaptive pooling.
         """
-        features = self.feature_extractor(x)
-        features = features.view(features.size(0), -1)
+        # Extract conv features (400-dim)
+        features = self.extract_features(x)
+        
         # Pass through classifier layers up to penultimate
         x = self.classifier[0](features)  # Linear 400->120
         x = self.classifier[1](x)         # ReLU

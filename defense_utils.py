@@ -18,6 +18,7 @@ import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+from torchvision import transforms  # CRITICAL: Required for ResNet input resizing
 from torch.utils.data import Dataset, DataLoader, Subset
 from sklearn.ensemble import IsolationForest
 from sklearn.decomposition import PCA
@@ -50,9 +51,19 @@ GTSRB_CLASSES = {
 # ============================================================
 # FEATURE EXTRACTION
 # ============================================================
+
+# Target resolution for feature extraction
+# ResNet/VGG expect 224x224, but our baseline LeNet uses 32x32
+# We upscale to 224x224 to preserve spatial features for better outlier detection
+FEATURE_EXTRACTOR_SIZE = 224
+
 def extract_features(dataloader, model, device, use_penultimate=True):
     """
     Extracts features from all samples using a trusted baseline model.
+    
+    CRITICAL FIX: Resizes images to 224x224 before feature extraction.
+    This preserves spatial information that would be lost if feeding
+    32x32 images directly to deeper networks.
     
     The key insight: Features from a TRUSTED model represent true visual content.
     Poisoned samples will have features that don't match their (corrupted) labels.
@@ -73,18 +84,26 @@ def extract_features(dataloader, model, device, use_penultimate=True):
     all_labels = []
     all_indices = []
     
+    # CRITICAL: Resize transform to improve feature quality
+    # Even for LeNet, upscaling can help preserve edge information
+    resize_transform = transforms.Resize((FEATURE_EXTRACTOR_SIZE, FEATURE_EXTRACTOR_SIZE))
+    
     current_idx = 0
     with torch.no_grad():
         for batch_idx, (images, labels) in enumerate(dataloader):
             images = images.to(device)
             
+            # CRITICAL FIX: Upscale images before feature extraction
+            # This preserves spatial features that would be destroyed at 32x32
+            images_resized = resize_transform(images)
+            
             if use_penultimate:
                 # Use penultimate layer (84-dim) - more semantic features
                 if hasattr(model, 'extract_penultimate_features'):
-                    features = model.extract_penultimate_features(images)
+                    features = model.extract_penultimate_features(images_resized)
                 else:
                     # Fallback: manually extract from classifier layers
-                    conv_features = model.feature_extractor(images)
+                    conv_features = model.feature_extractor(images_resized)
                     conv_features = conv_features.view(conv_features.size(0), -1)
                     x = model.classifier[0](conv_features)  # Linear 400->120
                     x = model.classifier[1](x)              # ReLU
@@ -93,9 +112,9 @@ def extract_features(dataloader, model, device, use_penultimate=True):
             else:
                 # Use conv features (400-dim) - lower-level features
                 if hasattr(model, 'extract_features'):
-                    features = model.extract_features(images)
+                    features = model.extract_features(images_resized)
                 else:
-                    features = model.feature_extractor(images)
+                    features = model.feature_extractor(images_resized)
                     features = features.view(features.size(0), -1)
             
             all_features.append(features.cpu().numpy())
@@ -802,5 +821,351 @@ def plot_confusion_matrices(baseline_preds, baseline_labels,
     
     plt.suptitle('Model Prediction Confusion Matrices (Normalized)', fontsize=14, fontweight='bold')
     plt.tight_layout()
+    return fig
+
+
+# ============================================================
+# RESULT SAVING AND LOADING UTILITIES
+# ============================================================
+
+def save_attack_results(filepath, attack_type, poison_ratio, model_state_dict,
+                        compromised_acc, baseline_acc=None, restored_acc=None,
+                        defense_metrics=None, training_history=None,
+                        restored_model_state_dict=None, extra_data=None):
+    """
+    Saves comprehensive attack and defense results to a .pth file.
+    
+    This allows loading all experiment data for cross-attack comparison.
+    
+    Args:
+        filepath: Path to save (e.g., 'results_flip_10.pth')
+        attack_type: 'label_flip', 'backdoor', 'noise_injection'
+        poison_ratio: Float (e.g., 0.10 for 10%)
+        model_state_dict: Compromised model weights
+        compromised_acc: Accuracy of compromised model on clean test set
+        baseline_acc: Baseline model accuracy (reference)
+        restored_acc: Accuracy after defense and retraining
+        defense_metrics: Dict with precision, recall, f1_score, etc.
+        training_history: Dict with train_loss, train_acc, val_loss, val_acc lists
+        restored_model_state_dict: Restored model weights (optional)
+        extra_data: Dict with any additional attack-specific data (e.g., ASR for backdoor)
+    """
+    results = {
+        # Metadata
+        'attack_type': attack_type,
+        'poison_ratio': poison_ratio,
+        'timestamp': str(np.datetime64('now')),
+        
+        # Model weights
+        'model_state_dict': model_state_dict,
+        'restored_model_state_dict': restored_model_state_dict,
+        
+        # Accuracies
+        'baseline_acc': baseline_acc,
+        'compromised_acc': compromised_acc,
+        'restored_acc': restored_acc,
+        'recovery': (restored_acc - compromised_acc) if (restored_acc and compromised_acc) else None,
+        
+        # Defense metrics
+        'defense_metrics': defense_metrics,
+        
+        # Training history
+        'training_history': training_history,
+        
+        # Extra attack-specific data
+        'extra_data': extra_data or {}
+    }
+    
+    torch.save(results, filepath)
+    print(f"✓ Results saved to: {filepath}")
+    return results
+
+
+def load_attack_results(filepath):
+    """
+    Loads comprehensive attack results from a .pth file.
+    
+    Returns:
+        results: Dictionary with all saved data
+    """
+    results = torch.load(filepath, map_location='cpu', weights_only=False)
+    print(f"✓ Loaded results from: {filepath}")
+    print(f"  Attack: {results.get('attack_type', 'unknown')}")
+    print(f"  Poison ratio: {results.get('poison_ratio', 0):.1%}")
+    print(f"  Compromised acc: {results.get('compromised_acc', 0):.2f}%")
+    if results.get('restored_acc'):
+        print(f"  Restored acc: {results.get('restored_acc', 0):.2f}%")
+    return results
+
+
+def load_all_attack_results(results_dir='.'):
+    """
+    Loads all attack result files from a directory.
+    
+    Looks for files matching pattern: results_*.pth
+    
+    Returns:
+        all_results: Dict mapping filename to results
+    """
+    import glob
+    import os
+    
+    all_results = {}
+    
+    # Find all result files
+    patterns = [
+        os.path.join(results_dir, 'results_*.pth'),
+    ]
+    
+    for pattern in patterns:
+        for filepath in glob.glob(pattern):
+            filename = os.path.basename(filepath)
+            try:
+                results = torch.load(filepath, map_location='cpu', weights_only=False)
+                all_results[filename] = results
+                print(f"✓ Loaded: {filename}")
+            except Exception as e:
+                print(f"✗ Failed to load {filename}: {e}")
+    
+    print(f"\nLoaded {len(all_results)} result files")
+    return all_results
+
+
+def create_comparison_dataframe(all_results):
+    """
+    Creates a pandas-style comparison summary from loaded results.
+    
+    Returns:
+        comparison_data: List of dicts suitable for DataFrame creation
+    """
+    comparison_data = []
+    
+    for filename, results in all_results.items():
+        row = {
+            'filename': filename,
+            'attack_type': results.get('attack_type', 'unknown'),
+            'poison_ratio': results.get('poison_ratio', 0),
+            'baseline_acc': results.get('baseline_acc', 0),
+            'compromised_acc': results.get('compromised_acc', 0),
+            'restored_acc': results.get('restored_acc', 0),
+            'recovery': results.get('recovery', 0),
+        }
+        
+        # Add defense metrics if available
+        defense_metrics = results.get('defense_metrics', {})
+        if defense_metrics:
+            row['precision'] = defense_metrics.get('precision', 0)
+            row['recall'] = defense_metrics.get('recall', 0)
+            row['f1_score'] = defense_metrics.get('f1_score', 0)
+        
+        # Add extra data (e.g., ASR for backdoor)
+        extra = results.get('extra_data', {})
+        for key, value in extra.items():
+            row[key] = value
+        
+        comparison_data.append(row)
+    
+    # Sort by attack type, then poison ratio
+    comparison_data.sort(key=lambda x: (x['attack_type'], x['poison_ratio']))
+    
+    return comparison_data
+
+
+# ============================================================
+# CROSS-ATTACK COMPARISON VISUALIZATION
+# ============================================================
+
+def plot_cross_attack_comparison(all_results, baseline_acc, figsize=(18, 12)):
+    """
+    Creates a comprehensive 6-panel comparison figure across all attack types.
+    
+    Args:
+        all_results: Dict from load_all_attack_results()
+        baseline_acc: Baseline model accuracy
+        figsize: Figure size tuple
+    
+    Returns:
+        fig: Matplotlib figure
+    """
+    # Organize results by attack type
+    attack_types = {}
+    for filename, results in all_results.items():
+        atype = results.get('attack_type', 'unknown')
+        if atype not in attack_types:
+            attack_types[atype] = []
+        attack_types[atype].append(results)
+    
+    # Sort each attack type by poison ratio
+    for atype in attack_types:
+        attack_types[atype].sort(key=lambda x: x.get('poison_ratio', 0))
+    
+    # Color scheme
+    colors = {
+        'label_flip': '#e74c3c',      # Red
+        'backdoor': '#9b59b6',         # Purple
+        'noise_injection': '#f39c12',  # Orange
+        'unknown': '#95a5a6'           # Gray
+    }
+    
+    labels = {
+        'label_flip': 'Label Flipping',
+        'backdoor': 'Backdoor Attack',
+        'noise_injection': 'Noise Injection',
+        'unknown': 'Unknown'
+    }
+    
+    fig = plt.figure(figsize=figsize)
+    
+    # ========== Panel 1: Accuracy vs Poison Rate (Line Plot) ==========
+    ax1 = fig.add_subplot(2, 3, 1)
+    for atype, results_list in attack_types.items():
+        ratios = [r['poison_ratio'] * 100 for r in results_list]
+        accs = [r.get('compromised_acc', 0) for r in results_list]
+        ax1.plot(ratios, accs, 'o-', color=colors.get(atype, '#333'), 
+                 label=labels.get(atype, atype), linewidth=2, markersize=8)
+    
+    ax1.axhline(y=baseline_acc, color='#2ecc71', linestyle='--', 
+                linewidth=2, label='Baseline')
+    ax1.set_xlabel('Poison Rate (%)', fontsize=11)
+    ax1.set_ylabel('Test Accuracy (%)', fontsize=11)
+    ax1.set_title('Accuracy Degradation by Attack Type', fontweight='bold')
+    ax1.legend(loc='lower left')
+    ax1.grid(alpha=0.3)
+    ax1.set_ylim(0, 100)
+    
+    # ========== Panel 2: Restored Accuracy (Line Plot) ==========
+    ax2 = fig.add_subplot(2, 3, 2)
+    for atype, results_list in attack_types.items():
+        ratios = [r['poison_ratio'] * 100 for r in results_list]
+        restored_accs = [r.get('restored_acc', 0) or 0 for r in results_list]
+        if any(restored_accs):
+            ax2.plot(ratios, restored_accs, 'o-', color=colors.get(atype, '#333'),
+                     label=labels.get(atype, atype), linewidth=2, markersize=8)
+    
+    ax2.axhline(y=baseline_acc, color='#2ecc71', linestyle='--',
+                linewidth=2, label='Baseline')
+    ax2.set_xlabel('Poison Rate (%)', fontsize=11)
+    ax2.set_ylabel('Restored Accuracy (%)', fontsize=11)
+    ax2.set_title('Accuracy After Defense', fontweight='bold')
+    ax2.legend(loc='lower left')
+    ax2.grid(alpha=0.3)
+    ax2.set_ylim(0, 100)
+    
+    # ========== Panel 3: Defense Recall (Line Plot) ==========
+    ax3 = fig.add_subplot(2, 3, 3)
+    for atype, results_list in attack_types.items():
+        ratios = [r['poison_ratio'] * 100 for r in results_list]
+        recalls = []
+        for r in results_list:
+            dm = r.get('defense_metrics', {})
+            recalls.append(dm.get('recall', 0) * 100 if dm else 0)
+        if any(recalls):
+            ax3.plot(ratios, recalls, 'o-', color=colors.get(atype, '#333'),
+                     label=labels.get(atype, atype), linewidth=2, markersize=8)
+    
+    ax3.set_xlabel('Poison Rate (%)', fontsize=11)
+    ax3.set_ylabel('Defense Recall (%)', fontsize=11)
+    ax3.set_title('Defense Success Rate (Recall)', fontweight='bold')
+    ax3.legend(loc='lower right')
+    ax3.grid(alpha=0.3)
+    ax3.set_ylim(0, 100)
+    
+    # ========== Panel 4: Recovery Amount (Bar Chart) ==========
+    ax4 = fig.add_subplot(2, 3, 4)
+    x_positions = []
+    x_labels = []
+    bar_colors = []
+    recoveries = []
+    
+    pos = 0
+    for atype, results_list in attack_types.items():
+        for r in results_list:
+            recovery = r.get('recovery', 0) or 0
+            recoveries.append(recovery)
+            x_positions.append(pos)
+            x_labels.append(f"{r['poison_ratio']*100:.0f}%")
+            bar_colors.append(colors.get(atype, '#333'))
+            pos += 1
+        pos += 0.5  # Gap between attack types
+    
+    bars = ax4.bar(x_positions, recoveries, color=bar_colors, edgecolor='black')
+    ax4.set_xticks(x_positions)
+    ax4.set_xticklabels(x_labels, rotation=45, ha='right', fontsize=9)
+    ax4.set_ylabel('Accuracy Recovery (%)', fontsize=11)
+    ax4.set_title('Model Recovery After Defense', fontweight='bold')
+    ax4.axhline(y=0, color='gray', linestyle='-', linewidth=0.5)
+    ax4.grid(axis='y', alpha=0.3)
+    
+    # Add value labels
+    for bar, val in zip(bars, recoveries):
+        if val != 0:
+            ax4.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                     f'{val:+.1f}', ha='center', va='bottom', fontsize=8)
+    
+    # ========== Panel 5: Defense F1 Score (Bar Chart) ==========
+    ax5 = fig.add_subplot(2, 3, 5)
+    x_positions = []
+    x_labels = []
+    bar_colors = []
+    f1_scores = []
+    
+    pos = 0
+    for atype, results_list in attack_types.items():
+        for r in results_list:
+            dm = r.get('defense_metrics', {})
+            f1 = dm.get('f1_score', 0) * 100 if dm else 0
+            f1_scores.append(f1)
+            x_positions.append(pos)
+            x_labels.append(f"{atype[:4]}_{r['poison_ratio']*100:.0f}%")
+            bar_colors.append(colors.get(atype, '#333'))
+            pos += 1
+    
+    bars = ax5.bar(x_positions, f1_scores, color=bar_colors, edgecolor='black')
+    ax5.set_xticks(x_positions)
+    ax5.set_xticklabels(x_labels, rotation=45, ha='right', fontsize=8)
+    ax5.set_ylabel('F1 Score (%)', fontsize=11)
+    ax5.set_title('Defense F1 Score by Attack', fontweight='bold')
+    ax5.set_ylim(0, 100)
+    ax5.grid(axis='y', alpha=0.3)
+    
+    # ========== Panel 6: Summary Legend/Stats ==========
+    ax6 = fig.add_subplot(2, 3, 6)
+    ax6.axis('off')
+    
+    # Create summary text
+    summary_lines = [
+        "CROSS-ATTACK COMPARISON SUMMARY",
+        "=" * 40,
+        f"Baseline Accuracy: {baseline_acc:.2f}%",
+        "",
+    ]
+    
+    for atype, results_list in attack_types.items():
+        if results_list:
+            avg_comp = np.mean([r.get('compromised_acc', 0) for r in results_list])
+            avg_rest = np.mean([r.get('restored_acc', 0) or 0 for r in results_list])
+            avg_recall = np.mean([r.get('defense_metrics', {}).get('recall', 0) * 100 
+                                  for r in results_list if r.get('defense_metrics')])
+            
+            summary_lines.append(f"{labels.get(atype, atype)}:")
+            summary_lines.append(f"  Avg Compromised: {avg_comp:.1f}%")
+            summary_lines.append(f"  Avg Restored: {avg_rest:.1f}%")
+            summary_lines.append(f"  Avg Defense Recall: {avg_recall:.1f}%")
+            summary_lines.append("")
+    
+    ax6.text(0.1, 0.9, '\n'.join(summary_lines), transform=ax6.transAxes,
+             fontsize=10, verticalalignment='top', fontfamily='monospace',
+             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    
+    # Add legend for colors
+    legend_elements = [plt.Line2D([0], [0], marker='o', color='w', 
+                                   markerfacecolor=colors.get(atype, '#333'),
+                                   markersize=10, label=labels.get(atype, atype))
+                       for atype in attack_types.keys()]
+    ax6.legend(handles=legend_elements, loc='lower left', fontsize=10)
+    
+    plt.suptitle('Data Poisoning Attack Comparison Study', fontsize=16, fontweight='bold', y=1.02)
+    plt.tight_layout()
+    
     return fig
 
