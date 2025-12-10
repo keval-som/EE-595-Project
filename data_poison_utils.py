@@ -81,19 +81,20 @@ class LeNetGTSRB(nn.Module):
     """
     A LeNet-style CNN adapted for the GTSRB dataset.
     
-    CRITICAL UPDATE: Uses AdaptiveAvgPool2d to handle variable input sizes.
-    This allows the model to accept both 32x32 (training) and 224x224 (defense) images.
-    The pooling layer always outputs 5x5 feature maps regardless of input resolution.
+    Architecture matches the saved baseline_model.pth which has:
+    - conv1, conv2 as separate named Conv2d layers
+    - adaptive_pool for variable input sizes
+    - classifier Sequential
+    - feature_extractor Sequential (references conv1, conv2)
     """
     def __init__(self, num_classes=NUM_CLASSES):
         super(LeNetGTSRB, self).__init__()
         
-        # Convolutional layers (no pooling here)
+        # Named conv layers (required for saved model compatibility)
         self.conv1 = nn.Conv2d(3, 6, kernel_size=5)
         self.conv2 = nn.Conv2d(6, 16, kernel_size=5)
         
-        # CRITICAL: Adaptive pooling ensures fixed output size (5x5) 
-        # regardless of input resolution (32x32 or 224x224)
+        # Adaptive pooling for variable input sizes (32x32 or 224x224)
         self.adaptive_pool = nn.AdaptiveAvgPool2d((5, 5))
         
         # Classifier head (expects 16 * 5 * 5 = 400 features)
@@ -105,7 +106,7 @@ class LeNetGTSRB(nn.Module):
             nn.Linear(84, num_classes)
         )
         
-        # Legacy feature_extractor for compatibility
+        # Feature extractor Sequential (references conv1, conv2 for compatibility)
         self.feature_extractor = nn.Sequential(
             self.conv1,
             nn.ReLU(),
@@ -116,16 +117,12 @@ class LeNetGTSRB(nn.Module):
         )
 
     def forward(self, x):
-        # Conv layers with ReLU and pooling
+        # Use named layers directly for forward pass
         x = torch.relu(self.conv1(x))
         x = nn.functional.max_pool2d(x, 2)
         x = torch.relu(self.conv2(x))
         x = nn.functional.max_pool2d(x, 2)
-        
-        # Adaptive pooling to handle any input size
-        x = self.adaptive_pool(x)
-        
-        # Flatten and classify
+        x = self.adaptive_pool(x)  # Ensures 5x5 output
         x = x.view(x.size(0), -1)
         x = self.classifier(x)
         return x
@@ -139,8 +136,8 @@ class LeNetGTSRB(nn.Module):
         x = nn.functional.max_pool2d(x, 2)
         x = torch.relu(self.conv2(x))
         x = nn.functional.max_pool2d(x, 2)
-        x = self.adaptive_pool(x)  # Always outputs 16 x 5 x 5
-        x = x.view(x.size(0), -1)  # Flatten to 400
+        x = self.adaptive_pool(x)
+        x = x.view(x.size(0), -1)
         return x
     
     def extract_penultimate_features(self, x):
